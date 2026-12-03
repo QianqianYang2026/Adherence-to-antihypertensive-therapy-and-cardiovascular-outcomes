@@ -1,0 +1,304 @@
+# =============================================================================
+# One-stage IPD meta-analysis of systolic blood pressure (SBP) by time-updated
+# adherence, overall and by trial design
+#
+# Linear mixed-effects model with a participant random intercept:
+#   mean_SBP ~ SBP_B + interval_start + RAND_ARM * high_adherence + TRIAL
+#              + covariates + high_adherence:covariates + (1 | NEWID)
+#
+# Treatment effect (intervention minus comparator, mm Hg):
+#   lower adherence  = RAND_ARM
+#   higher adherence = RAND_ARM + RAND_ARM:high_adherence
+#   difference       = RAND_ARM:high_adherence (Wald test)
+#
+# Adherence: High = 1; Low or Discontinued = 0; Unassessed = excluded.
+#
+# Input (individual participant data; not publicly available):
+#   participants.csv  one row per participant: TRIAL, PATIENT_ID, RAND_ARM
+#                     (1 intervention, 0 comparator), STUDY_DESIGN and the
+#                     baseline covariates listed below
+#   adherence.csv     adherence assessments: PATID, TRIAL, time (days since
+#                     randomisation), adherence_code (0 Low, 1 High,
+#                     2 Discontinued, 3 Unassessed)
+#   bp/<TRIAL>.csv    SBP measurements: PATIENT_ID, TVISIT (days), SBP
+#
+# Requires dplyr >= 1.1.0.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(readr)
+  library(tidyr)
+  library(purrr)
+  library(lme4)
+})
+
+
+# ---- Settings ----------------------------------------------------------------
+
+data_dir <- "data"
+out_path <- file.path("results", "one_stage")
+dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
+
+trial_set <- c("IDNT", "ALLHAT", "ASCOT", "HIJCREATE", "AASK",
+               "ACCORD", "PROGRESS", "SHEP", "SPRINT")
+
+covariates <- c("AGE", "GENDER", "SBP_B", "SMOKE", "BMI", "HXCVD", "HXDM", "RXANTIHY")
+
+CODE_LOW        <- 0L
+CODE_HIGH       <- 1L
+CODE_DISCON     <- 2L
+CODE_UNASSESSED <- 3L
+
+
+# ---- Participants --------------------------------------------------------------
+
+participants <- read_csv(file.path(data_dir, "participants.csv"), show_col_types = FALSE) %>%
+  mutate(TRIAL = if_else(TRIAL == "ASCOT-BPLA", "ASCOT", as.character(TRIAL))) %>%
+  filter(TRIAL %in% trial_set) %>%
+  mutate(
+    PATIENT_ID = as.character(PATIENT_ID),
+    NEWID      = paste0(TRIAL, "_", PATIENT_ID),
+    RAND_ARM   = suppressWarnings(as.numeric(as.character(RAND_ARM)))
+  ) %>%
+  filter(RAND_ARM %in% c(0, 1)) %>%
+  mutate(
+    trial_type = case_when(
+      TRIAL == "AASK"                                   ~ "intensity",
+      TRIAL %in% c("IDNT", "SHEP")                      ~ "placebo_control",
+      STUDY_DESIGN == "Active vs placebo"               ~ "placebo_control",
+      STUDY_DESIGN == "Comparing drug classes"          ~ "drug_comparison",
+      STUDY_DESIGN == "Comparing treatment intensities" ~ "intensity"
+    )
+  )
+
+
+# ---- Time-updated adherence -------------------------------------------------------
+
+adh <- read_csv(file.path(data_dir, "adherence.csv"), show_col_types = FALSE) %>%
+  mutate(
+    TRIAL          = if_else(TRIAL == "ASCOT-BPLA", "ASCOT", as.character(TRIAL)),
+    PATIENT_ID     = as.character(PATID),
+    NEWID          = paste0(TRIAL, "_", PATIENT_ID),
+    time           = suppressWarnings(as.numeric(time)),
+    adherence_code = suppressWarnings(as.integer(adherence_code))
+  ) %>%
+  filter(
+    TRIAL %in% trial_set,
+    !is.na(PATIENT_ID),
+    !is.na(time),
+    time >= 0,
+    adherence_code %in% c(CODE_LOW, CODE_HIGH, CODE_DISCON, CODE_UNASSESSED)
+  ) %>%
+  semi_join(participants, by = c("NEWID", "TRIAL")) %>%
+  select(NEWID, TRIAL, PATIENT_ID, time, adherence_code) %>%
+  arrange(NEWID, time) %>%
+  distinct(NEWID, time, .keep_all = TRUE)
+
+## In trials with no adherence assessment at randomisation, participants are
+## assumed to have higher adherence until their first assessment. In the other
+## trials, time before a participant's first assessment is unassessed.
+trials_with_time0    <- adh %>% filter(time == 0) %>% distinct(TRIAL) %>% pull(TRIAL)
+trials_without_time0 <- setdiff(unique(participants$TRIAL), trials_with_time0)
+
+initial_high <- participants %>%
+  filter(TRIAL %in% trials_without_time0) %>%
+  distinct(NEWID, TRIAL, PATIENT_ID) %>%
+  mutate(time = 0, adherence_code = CODE_HIGH)
+
+adh <- bind_rows(adh, initial_high) %>%
+  arrange(NEWID, time) %>%
+  distinct(NEWID, time, .keep_all = TRUE) %>%
+  mutate(
+    adh_value = case_when(
+      adherence_code == CODE_HIGH                  ~ 1L,
+      adherence_code %in% c(CODE_LOW, CODE_DISCON) ~ 0L,
+      TRUE                                         ~ NA_integer_
+    )
+  )
+
+
+# ---- SBP measurements ---------------------------------------------------------------
+
+read_bp <- function(trial) {
+  read.csv(file.path(data_dir, "bp", paste0(trial, ".csv")), stringsAsFactors = FALSE) %>%
+    transmute(
+      PATIENT_ID = as.character(PATIENT_ID),
+      TRIAL      = trial,
+      TVISIT     = suppressWarnings(as.numeric(TVISIT)),
+      SBP        = suppressWarnings(as.numeric(SBP))
+    ) %>%
+    filter(!is.na(SBP), !is.na(TVISIT), TVISIT > 0) %>%
+    arrange(PATIENT_ID, TVISIT)
+}
+
+bp <- map_dfr(trial_set, read_bp) %>%
+  mutate(NEWID = paste0(TRIAL, "_", PATIENT_ID)) %>%
+  semi_join(participants, by = c("NEWID", "TRIAL"))
+
+
+# ---- Mean SBP within each adherence interval -------------------------------------------
+# An interval runs from one adherence change point to the next; SBP measured
+# in an interval is attributed to the adherence state at its start.
+
+intervals <- adh %>%
+  transmute(NEWID, TRIAL, interval_start = time, high_adherence = adh_value) %>%
+  group_by(NEWID) %>%
+  mutate(interval_end = lead(interval_start, default = Inf)) %>%
+  ungroup() %>%
+  filter(interval_end > interval_start)
+
+analysis_data <- intervals %>%
+  inner_join(bp, by = c("NEWID", "TRIAL"), relationship = "many-to-many") %>%
+  filter(TVISIT >= interval_start, TVISIT < interval_end) %>%
+  group_by(NEWID, TRIAL, interval_start, interval_end, high_adherence) %>%
+  summarise(mean_SBP = mean(SBP, na.rm = TRUE), n_SBP_measurements = n(), .groups = "drop") %>%
+  filter(!is.na(mean_SBP), !is.na(high_adherence)) %>%
+  left_join(
+    participants %>% select(TRIAL, NEWID, RAND_ARM, trial_type, all_of(covariates)),
+    by = c("NEWID", "TRIAL")
+  ) %>%
+  mutate(
+    high_adherence = factor(high_adherence, levels = c(0, 1), labels = c("Low", "High")),
+    TRIAL          = factor(TRIAL)
+  )
+
+
+# ---- Model ------------------------------------------------------------------------------
+
+fit_sbp_group <- function(data, group_name) {
+
+  dat <- if (group_name == "OVERALL") data else filter(data, trial_type == group_name)
+  dat <- droplevels(dat)
+
+  if (nrow(dat) == 0 || n_distinct(dat$high_adherence) < 2) return(NULL)
+
+  n_trials <- n_distinct(dat$TRIAL)
+
+  ## Continuous variables are standardised within the dataset analysed
+  dat_scaled <- dat %>%
+    mutate(across(all_of(c("SBP_B", "interval_start", "AGE", "BMI")), ~ as.numeric(scale(.))))
+
+  covs <- covariates[covariates != "SBP_B"]
+
+  model_formula <- as.formula(paste0(
+    "mean_SBP ~ SBP_B + interval_start + RAND_ARM * high_adherence + ",
+    if (n_trials > 1) "TRIAL + " else "",
+    paste(covs, collapse = " + "), " + ",
+    paste(paste0("high_adherence:", covs), collapse = " + "),
+    " + (1 | NEWID)"
+  ))
+
+  model <- lmer(model_formula, data = dat_scaled, REML = TRUE)
+
+  beta     <- fixef(model)
+  V        <- as.matrix(vcov(model))
+  int_term <- intersect(c("RAND_ARM:high_adherenceHigh", "high_adherenceHigh:RAND_ARM"), names(beta))[1]
+
+  est_low  <- beta[["RAND_ARM"]]
+  se_low   <- sqrt(V["RAND_ARM", "RAND_ARM"])
+  est_high <- est_low + beta[[int_term]]
+  se_high  <- sqrt(V["RAND_ARM", "RAND_ARM"] + V[int_term, int_term] + 2 * V["RAND_ARM", int_term])
+  est_diff <- beta[[int_term]]
+  se_diff  <- sqrt(V[int_term, int_term])
+
+  make_row <- function(status, est, se, p = NA_real_) {
+    tibble(
+      Group              = group_name,
+      N_Trials           = n_trials,
+      N_Participants     = n_distinct(dat$NEWID),
+      N_Intervals        = nrow(dat),
+      Adherence_Status   = status,
+      Estimate           = est,
+      SE                 = se,
+      CI_lower           = est - 1.96 * se,
+      CI_upper           = est + 1.96 * se,
+      SBP_Reduction_CI   = sprintf("%.2f (%.2f to %.2f)", est, est - 1.96 * se, est + 1.96 * se),
+      P_Interaction_Wald = p
+    )
+  }
+
+  list(
+    results = bind_rows(
+      make_row("Higher adherence", est_high, se_high),
+      make_row("Lower adherence", est_low, se_low),
+      make_row("Interaction (High - Low)", est_diff, se_diff,
+               2 * pnorm(abs(est_diff / se_diff), lower.tail = FALSE))
+    ),
+    model = model
+  )
+}
+
+
+# ---- Run overall and by trial design -------------------------------------------------------
+
+analysis_groups <- c("OVERALL", "placebo_control", "drug_comparison", "intensity")
+
+sbp_models <- set_names(
+  map(analysis_groups, ~ fit_sbp_group(analysis_data, .x)),
+  analysis_groups
+)
+
+sbp_results <- map_dfr(compact(sbp_models), "results") %>%
+  mutate(
+    Group_Label = factor(
+      recode(Group,
+             OVERALL         = "Overall",
+             placebo_control = "Placebo-controlled trials",
+             drug_comparison = "Drug class comparison trials",
+             intensity       = "Blood pressure-lowering intensity trials"),
+      levels = c("Overall", "Placebo-controlled trials",
+                 "Blood pressure-lowering intensity trials", "Drug class comparison trials")
+    )
+  ) %>%
+  arrange(Group_Label)
+
+print(sbp_results %>% select(Group_Label, Adherence_Status, SBP_Reduction_CI, P_Interaction_Wald), n = Inf)
+
+write_csv(sbp_results, file.path(out_path, "SBP_overall_and_by_study_type.csv"))
+
+
+# ---- Participants and SBP measurements used by each model (forest plot) -------------------------
+
+model_vars <- c("mean_SBP", "interval_start", "RAND_ARM", "high_adherence", "TRIAL", "NEWID", covariates)
+
+count_sbp_group <- function(data, group_name, model) {
+
+  dat <- if (group_name == "OVERALL") data else filter(data, trial_type == group_name)
+  dat <- filter(dat, if_all(all_of(model_vars), ~ !is.na(.x)))
+
+  if (nrow(dat) != nobs(model)) {
+    warning("Counts for ", group_name, " use ", nrow(dat), " intervals; the model used ", nobs(model), ".")
+  }
+
+  dat %>%
+    mutate(
+      Adherence_Status = if_else(high_adherence == "High", "Higher adherence", "Lower adherence"),
+      Arm              = if_else(RAND_ARM == 1, "Intervention", "Comparator")
+    ) %>%
+    group_by(Adherence_Status, Arm) %>%
+    summarise(
+      N_participants     = n_distinct(NEWID),
+      N_intervals        = n(),
+      N_SBP_measurements = sum(n_SBP_measurements),
+      .groups = "drop"
+    ) %>%
+    complete(
+      Adherence_Status = c("Higher adherence", "Lower adherence"),
+      Arm              = c("Intervention", "Comparator"),
+      fill = list(N_participants = 0L, N_intervals = 0L, N_SBP_measurements = 0L)
+    ) %>%
+    mutate(Group = group_name, .before = 1)
+}
+
+sbp_counts <- map_dfr(
+  names(compact(sbp_models)),
+  ~ count_sbp_group(analysis_data, .x, sbp_models[[.x]]$model)
+) %>%
+  arrange(
+    factor(Group, levels = analysis_groups),
+    factor(Adherence_Status, levels = c("Higher adherence", "Lower adherence")),
+    factor(Arm, levels = c("Intervention", "Comparator"))
+  )
+
+write_csv(sbp_counts, file.path(out_path, "SBP_overall_and_by_study_type_counts.csv"))
